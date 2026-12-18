@@ -82,7 +82,293 @@ head(labelled_BPD)
 #check how many each category
 table (labelled_BPD$Category)
 
-#SPLIT INTO TRAINING AND TEST SET
+#convert categories into factors
+labelled_BPD$Category <- factor(labelled_BPD$Category, levels = c("First-person", "Third-person", "General discussion/Others"))
+
+#Split into training and testing data (70:30)
+#create training and test set
+set.seed(2025)
+
+#Randomly select 70% of labelled posts
+idx <- createDataPartition(labelled_BPD$Category,p = 0.70,list = FALSE)
+
+#Training dataset
+train <- labelled_BPD[idx, ]
+
+#Testing dataset
+test <- labelled_BPD[-idx, ]
+
+#Check number of posts in training and test set
+nrow(train)
+nrow(test)
+
+#Check category distribution
+table(train$Category)
+table(test$Category)
+
+# Check category proportions
+prop.table(table(train$Category))
+prop.table(table(test$Category))
+
+
+
+
+#-------CREATE FIVE STRATIFIED FOLDS; 4 groups used to train SVM and NB , remaining group use to validate both models
+folds <- createFolds(labelled_BPD$Category, k = 5, returnTrain = FALSE)
+
+sapply(folds, length)
+lapply(folds, function(i) {table(labelled_BPD$Category[i])})
+
+
+#-------PERFORM CROSS VALIDATION FOR SVM AND NB
+
+#Prepare full labelled text
+# Create corpus from all 300 labelled posts
+corp_final <- corpus( labelled_BPD, text_field = "Text")
+
+# Check number of documents
+ndoc(corp_final)
+
+
+#Tokenisation
+#Pronouns to preserve
+pronouns <- c( "i", "me", "my", "mine", "myself",
+  "we", "us", "our", "ours", "ourselves",
+  "he", "him", "his", "himself",
+  "she", "her", "hers", "herself",
+  "they", "them", "their", "theirs", "themselves")
+
+#Remove other stopwords
+custom_stopwords <- setdiff(stopwords("en"), pronouns)
+
+#Tokenise
+tok_final <- tokens(corp_final,
+  remove_punct = TRUE,
+  remove_symbols = TRUE,
+  remove_numbers = TRUE,
+  remove_url = TRUE) |>
+  tokens_tolower() |>
+  tokens_remove(custom_stopwords)
+
+#Create DFM
+dfm_final <- dfm(tok_final)
+dim(dfm_final)
+
+#Prepare clasification label
+y_final <- factor(labelled_BPD$Category)
+table(y_final)
+
+#COMPARE SVM AND NB
+
+#Create function for evaluation
+evaluate_model <- function(actual, predicted, classes) {
+  cm <- table(
+    factor(predicted, levels = classes),
+    factor(actual, levels = classes))
+  tp <- diag(cm)
+  
+  precision <- ifelse(rowSums(cm) == 0,0,
+    tp / rowSums(cm))
+  
+  recall <- ifelse(colSums(cm) == 0,0,
+    tp / colSums(cm))
+  
+  f1 <- ifelse(
+    precision + recall == 0,0,2 * precision * recall / (precision + recall))
+  
+  c(Accuracy = sum(tp) / sum(cm),
+    Macro_Precision = mean(precision),
+    Macro_Recall = mean(recall),
+    Macro_F1 = mean(f1))}
+
+# Store results
+cv_comparison <- data.frame()
+classes <- levels(y_final)
+
+for (i in seq_along(folds)) {
+  #Validation indices
+  val_idx <- folds[[i]]
+  
+  #Training indices
+  tr_idx <- setdiff(seq_len(nrow(labelled_BPD)),val_idx)
+  
+  #Create training and validation DFMs
+  fold_tr <- dfm_final[tr_idx, ]
+  fold_val <- dfm_final[val_idx, ]
+  
+  #Keep only features found in training
+  fold_tr <- dfm_trim(fold_tr,min_docfreq = 1)
+  
+  #Match validation vocabulary to training
+  fold_val <- dfm_match(fold_val,features = featnames(fold_tr))
+  
+  #Prepare labels
+  y_fold_tr <- y_final[tr_idx]
+  y_fold_val <- y_final[val_idx]
+  
+  # ---- MODEL 1: NAIVE BAYES
+
+  nb_model <- textmodel_nb(fold_tr,y = y_fold_tr,distribution = "multinomial")
+  nb_pred <- predict(nb_model,newdata = fold_val)
+  
+  nb_metrics <- evaluate_model(actual = y_fold_val,predicted = nb_pred,classes = classes)
+  
+  # ---------MODEL 2: SVM
+  # -------------------------
+  #Convert to sparse matrices
+  counts_tr <- as(fold_tr, "dgCMatrix")
+  counts_val <- as(fold_val, "dgCMatrix")
+  
+  #Calculate IDF from training fold
+  doc_freq <- Matrix::colSums(counts_tr > 0)
+  
+  fold_idf <- log((1 + nrow(counts_tr)) /(1 + doc_freq)) + 1
+  
+  #Apply TF-IDF
+  x_fold_tr <- counts_tr %*%
+    Matrix::Diagonal(x = fold_idf)
+  
+  x_fold_val <- counts_val %*%
+    Matrix::Diagonal(x = fold_idf)
+  
+  #Train linear SVM
+  svm_model <- e1071::svm(x = x_fold_tr,
+    y = y_fold_tr,
+    kernel = "linear",
+    type = "C-classification",
+    cost = 1,
+    scale = FALSE)
+  
+  #Predict validation data
+  svm_pred <- predict(svm_model,
+    newdata = x_fold_val)
+  
+  svm_metrics <- evaluate_model(actual = y_fold_val,
+    predicted = svm_pred,
+    classes = classes)
+  
+#---------SAVE RESULTS
+  cv_comparison <- rbind(cv_comparison, data.frame(Fold = i,
+      Model = "Naive Bayes",
+      t(nb_metrics)),
+    
+    data.frame(Fold = i,
+      Model = "SVM",
+      t(svm_metrics)))}
+
+#VIEW CROSS VALIDATION RESULT
+cv_comparison
+
+#CALCULATE AVERAGE PERFORMANCE
+cv_summary <- cv_comparison |>
+  group_by(Model) |>
+  summarise(Mean_Accuracy = mean(Accuracy),
+    Mean_Precision = mean(Macro_Precision),
+    Mean_Recall = mean(Macro_Recall),
+    Mean_F1 = mean(Macro_F1),
+    .groups = "drop")
+
+cv_summary
+
+
+#--------TUNE CV PARAMETER
+cost_values <- c(0.01, 0.1, 1, 10, 100)
+
+library(e1071)
+library(Matrix)
+library(quanteda)
+
+# Cost values to test
+cost_values <- c(0.01, 0.1, 1, 10, 100)
+
+# Store results
+svm_tuning <- data.frame()
+
+for (cost_value in cost_values) {fold_results <- data.frame()
+  
+  for (i in seq_along(folds)) {
+    #Validation indices
+    val_idx <- folds[[i]]
+    #Training indices
+    tr_idx <- setdiff( seq_len(nrow(dfm_final)), val_idx)
+    
+    #Training and validation DFMs
+    fold_tr <- dfm_final[tr_idx, ]
+    fold_val <- dfm_final[val_idx, ]
+    
+    #Keep training vocabulary only
+    fold_tr <- dfm_trim(fold_tr,min_docfreq = 1)
+    fold_val <- dfm_match(fold_val,features = featnames(fold_tr))
+    
+    #Convert to sparse matrices
+    counts_tr <- as(fold_tr, "dgCMatrix")
+    counts_val <- as(fold_val, "dgCMatrix")
+    
+    #Calculate IDF using training fold
+    doc_freq <- Matrix::colSums(counts_tr > 0)
+    fold_idf <- log((1 + nrow(counts_tr)) / (1 + doc_freq)) + 1
+    
+    #Apply TF-IDF
+    x_fold_tr <- counts_tr %*%
+      Matrix::Diagonal(x = fold_idf)
+    
+    x_fold_val <- counts_val %*%
+      Matrix::Diagonal(x = fold_idf)
+    
+    #Train SVM with current cost
+    svm_model <- e1071::svm(x = x_fold_tr,y = y_final[tr_idx],kernel = "linear",
+      type = "C-classification", cost = cost_value, scale = FALSE)
+    
+    #Predict validation fold
+    svm_pred <- predict(svm_model,newdata = x_fold_val)
+    
+    #Evaluate predictions
+    metrics <- evaluate_model(actual = y_final[val_idx],
+      predicted = svm_pred,classes = levels(y_final))
+    
+    # Store fold results
+    fold_results <- rbind(fold_results,
+      data.frame(Fold = i,Cost = cost_value,
+        t(metrics)))}
+  
+  svm_tuning <- rbind(svm_tuning, fold_results)}
+
+#AVERAGE PERFORMANCE FOR EACH COST
+svm_tuning_summary <- svm_tuning |>
+  group_by(Cost) |>
+  summarise(
+    Mean_Accuracy = mean(Accuracy),
+    Mean_Precision = mean(Macro_Precision),
+    Mean_Recall = mean(Macro_Recall),
+    Mean_F1 = mean(Macro_F1),
+    .groups = "drop")
+
+svm_tuning_summary
+best_cost
+
+
+# Convert DFM into sparse matrix
+x_final_counts <- as(dfm_final, "dgCMatrix")
+
+# Calculate document frequency
+doc_freq_final <- Matrix::colSums(x_final_counts > 0)
+
+# Calculate IDF using all 300 posts
+idf_final <- log(
+  (1 + nrow(x_final_counts)) /
+    (1 + doc_freq_final)
+) + 1
+
+# Apply TF-IDF
+x_final <- x_final_counts %*%
+  Matrix::Diagonal(x = idf_final)
+
+
+
+
+
+
+#-------SPLIT INTO TRAINING AND TEST SET
 
 #convert categories into factors
 labelled_BPD$Category <- as.factor(labelled_BPD$Category)
@@ -289,17 +575,13 @@ library(Matrix)
 
 set.seed(2025)
 
-# Create stratified folds
-folds <- createFolds(
-  y_final,
-  k = 5,
-  returnTrain = FALSE
-)
+#Create stratified 5 fold cross validation
+folds <- createFolds(y_final,k = 5,returnTrain = FALSE)
 
-# Cost values to compare
+#Cost values to compare
 cost_values <- c(0.01, 0.1, 1, 10, 100)
 
-# Store results
+#Store results
 cv_results <- data.frame()
 
 for (cost_value in cost_values) {
