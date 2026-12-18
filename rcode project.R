@@ -27,7 +27,6 @@ library (readxl)
 BPD <- read_csv("bpd.csv")
 set.seed(2025)
 
-
 head (BPD)
 names (BPD)
 dim(BPD)
@@ -79,18 +78,18 @@ names (labelled_BPD)
 # Check first few rows
 head(labelled_BPD)
 
-#check how many each category
+#check category distribution
 table (labelled_BPD$Category)
 
 #convert categories into factors
 labelled_BPD$Category <- factor(labelled_BPD$Category, levels = c("First-person", "Third-person", "General discussion/Others"))
 
-#Split into training and testing data (70:30)
+#--------------TRAINING AND TEST SET SPLIT
 #create training and test set
 set.seed(2025)
 
 #Randomly select 70% of labelled posts
-idx <- createDataPartition(labelled_BPD$Category,p = 0.70,list = FALSE)
+idx <- sample(seq_len(nrow(labelled_BPD)),size = ceiling(0.7 * nrow(labelled_BPD)))
 
 #Training dataset
 train <- labelled_BPD[idx, ]
@@ -106,28 +105,97 @@ nrow(test)
 table(train$Category)
 table(test$Category)
 
-# Check category proportions
-prop.table(table(train$Category))
-prop.table(table(test$Category))
+#-------CREATE FIVE STRATIFIED FOLDS
+folds <- createFolds(  train$Category, k = 5,returnTrain = FALSE)
 
-
-
-
-#-------CREATE FIVE STRATIFIED FOLDS; 4 groups used to train SVM and NB , remaining group use to validate both models
-folds <- createFolds(labelled_BPD$Category, k = 5, returnTrain = FALSE)
-
+#Check number of observations in each fold
 sapply(folds, length)
-lapply(folds, function(i) {table(labelled_BPD$Category[i])})
+
+#-------PREPARE TEXT DATA USING TF-IDF FOR 5 FOLD CROSS VALIDATION
+
+#------------------Prepare the text data for the first fold
+#Select Fold 1 as validation data
+valid_idx <- folds[[1]]
+
+#The other four folds become training data
+train_idx_fold <- setdiff(seq_len(nrow(train)),valid_idx)
+
+#Create training and validation datasets
+fold_train <- train[train_idx_fold, ]
+fold_valid <- train[valid_idx, ]
+
+# Check number of posts
+nrow(fold_train)
+nrow(fold_valid)
+
+#TOKENISATION
+#Create tokens for training data
+tokens_train <- tokens(corpus(fold_train$Text),
+remove_punct = TRUE,remove_numbers = TRUE,remove_symbols = TRUE)
+#Convert to lowercase
+tokens_train <- tokens_tolower(tokens_train)
+
+#Create tokens for validation data
+tokens_valid <- tokens(corpus(fold_valid$Text),
+                       remove_punct = TRUE,remove_numbers = TRUE,remove_symbols = TRUE)
+# Convert to lowercase
+tokens_valid <- tokens_tolower(tokens_valid)
+
+#DFM
+# Create DFM for training data
+dfm_fold_train <- dfm(tokens_train)
+
+# Create DFM for validation data
+dfm_fold_valid <- dfm(tokens_valid)
+
+# Check dimensions
+dim(dfm_fold_train)
+dim(dfm_fold_valid)
+
+# Make validation DFM use the same words and column order as the training DFM
+dfm_fold_valid <- dfm_match(dfm_fold_valid,features = featnames(dfm_fold_train))
+
+#CONVERT DFM INTO SPARSE MATRICES
+# Convert training and validation DFMs
+x_train_counts <- as(dfm_fold_train, "dgCMatrix")
+x_valid_counts <- as(dfm_fold_valid, "dgCMatrix")
+
+#CALCULATE TF-IDF
+# Calculate document frequency using training data
+doc_freq <- Matrix::colSums(x_train_counts > 0)
+
+#Calculate IDF
+idf <- log((1 + nrow(x_train_counts)) /(1 + doc_freq)) + 1
+
+#Apply TF-IDF to training data
+x_train_tfidf <- x_train_counts %*%
+  Matrix::Diagonal(x = idf)
+
+#Apply the SAME IDF weights to validation data
+x_valid_tfidf <- x_valid_counts %*%
+  Matrix::Diagonal(x = idf)
+
+# Check dimensions
+dim(x_train_tfidf)
+dim(x_valid_tfidf)
+
+#Check first few values
+x_train_tfidf[1:5, 1:5]
+
+#Training labels
+y_train <- fold_train$Category
+
+#Validation labels
+y_valid <- fold_valid$Category
 
 
-#-------PERFORM CROSS VALIDATION FOR SVM AND NB
 
-#Prepare full labelled text
-# Create corpus from all 300 labelled posts
-corp_final <- corpus( labelled_BPD, text_field = "Text")
 
-# Check number of documents
-ndoc(corp_final)
+
+
+
+
+
 
 
 #Tokenisation
